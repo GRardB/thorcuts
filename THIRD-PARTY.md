@@ -3,9 +3,10 @@
 ## Lucide
 
 The app's icons adapt [Lucide](https://lucide.dev) icons: the launcher icon's handle, blade and
-corkscrew and the whole status bar icon are Lucide's `pocket-knife`; the launcher's D-pad and
-buttons follow Lucide's `gamepad`. The files are `app/icons/thorcuts-launcher.svg`,
-`app/icons/thorcuts-status.svg`, `app/src/main/res/drawable/ic_launcher_foreground.xml`,
+corkscrew are modelled in 3D after Lucide's `pocket-knife`, and the whole status bar icon is
+that icon. The files are `app/icons/thorcuts-launcher.html`,
+`app/icons/thorcuts-launcher-monochrome.svg`, `app/icons/thorcuts-status.svg`,
+`app/src/main/res/drawable-xxxhdpi/ic_launcher_foreground.webp`,
 `app/src/main/res/drawable/ic_launcher_monochrome.xml` and
 `app/src/main/res/drawable/ic_stat_thorcuts.xml`.
 

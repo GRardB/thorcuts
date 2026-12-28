@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher icon's background layer: the owner's purple-grey, lit from the top left like the
+     knife in front of it. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient
+        android:angle="315"
+        android:endColor="#2B2836"
+        android:startColor="#6A6480" />
+</shape>

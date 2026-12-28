@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><title>Thorcuts launcher icon</title>
+<!--
+  The source of the launcher icon: a pocket knife with a controller for a handle, modelled as a
+  signed distance field and path-traced in WebGL 2. To change the icon, edit MATERIALS, TILT or
+  the shapes in map(), open this file in Chrome, wait for the render and save the image (it is
+  1080 px, transparent, shadow included). Then, from the repo root:
+
+    magick thorcuts.png -resize 432x432 -quality 90 \
+      app/src/main/res/drawable-xxxhdpi/ic_launcher_foreground.webp
+
+  The image is the whole 108 dp adaptive canvas; the art stays in the 66 dp safe circle. The page
+  previews it on ic_launcher_background.xml's gradient. If a shape moves, keep
+  ic_launcher_monochrome.xml in step. Shapes sit on a 24-unit grid, y down, after the layout of
+  Lucide's pocket-knife (ISC; the notice is in THIRD-PARTY.md at the repo root).
+-->
+<style>body{margin:24px;font:16px system-ui}img{width:540px;background:linear-gradient(135deg,#6A6480,#2B2836)}</style>
+<p id="status">Rendering…</p><img id="out" alt="">
+<script type="x-shader" id="frag">#version 300 es
+precision highp float; precision highp int;
+layout(location=0) out vec4 o0; layout(location=1) out vec4 o1;
+uniform float res; uniform int frame; uniform vec2 tilt;
+uniform vec3 col[12]; uniform vec2 pbr[12]; // pbr = metal, roughness
+uniform vec3 wall; uniform vec3 rimc; uniform float span; uniform vec2 ctr;
+uint S; float rnd(){S=S*747796405u+2891336453u;uint w=((S>>((S>>28u)+4u))^S)*277803737u;w=(w>>22u)^w;return float(w)/4294967296.;}
+mat3 M;
+float ext(float d,float z,float h,float r){vec2 w=vec2(d+r,abs(z)-h+r);return min(max(w.x,w.y),0.)+length(max(w,0.))-r;}
+float seg(vec2 p,vec2 a,vec2 b){p-=a;b-=a;return length(p-b*clamp(dot(p,b)/dot(b,b),0.,1.));}
+float box(vec2 p,vec2 b){p=abs(p)-b;return length(max(p,0.))+min(max(p.x,p.y),0.);}
+float smax(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return max(a,b)+h*h*k*.25;}
+float smin(float a,float b,float k){return -smax(-a,-b,k);}
+float helix(vec2 g,float z,float r0){
+  float L=g.y; vec2 q=vec2(g.x-3.9,z); float P=3.3;
+  float R=1.3*(1.-smoothstep(10.6,12.6,L));
+  float a=atan(q.y,q.x); float y=L-P*a/6.2831853-.6; y-=P*round(y/P);
+  float r=r0*mix(.7,1.,smoothstep(2.6,6.2,L));
+  float d=length(vec2(length(q)-R,y*.94))-r; d=smax(d,max(3.1-L,L-12.6),1.1);
+  float s=length(vec3(q,L-clamp(L,12.3,16.)))-r0*.95; return smin(d,s,1.1)*.55;}
+void U(inout vec2 a,float d,float m){if(d<a.x)a=vec2(d,m);}
+vec2 map(vec3 p){
+  p=p*M; vec2 g=vec2(p.x+ctr.x,ctr.y-p.y); float z=p.z; vec2 a=vec2(1e3,0.);
+  float cap=seg(g,vec2(18.,6.),vec2(6.,18.));
+    float d2=cap-4.6, top=3.03;
+    float dm=.052*cap*cap; float d=ext(d2,z-.1+dm*smoothstep(-1.,2.5,z),3.05,2.3)*.85; // one shell, domed on top
+    // dish under the d-pad, wells round the buttons
+    vec2 dp=g-vec2(6.25,17.75); d=smax(d,-(length(vec3(dp,z-top-7.))-7.42),.25);
+    vec2 b=g-vec2(17.75,6.25); vec2 ab=abs(b); vec2 c=ab.x>ab.y?vec2(1.72,0.):vec2(0.,1.72);
+    float bd=length(ab-c); d=smax(d,-max(bd-1.12,top-.3-z),.12);
+    U(a,d,1.);
+    float cr=min(box(dp,vec2(2.35,.78)),box(dp,vec2(.78,2.35)));
+    float h=.75-.18*exp(-dot(dp,dp)*.6);
+    U(a,ext(cr,z-top+.05,h,.28)*.9,5.);
+    float id=ab.x>ab.y?(b.x>0.?6.:8.):(b.y>0.?7.:9.);
+    float dome=length(vec3(ab-c,z-top+.95))-1.7; U(a,smax(bd-.98,dome,.3),id);
+    vec2 m=g-vec2(12.); vec2 e=vec2(m.x-m.y,m.x+m.y)*.70711; // e.x runs along the handle
+    e.x=abs(e.x)-.85; U(a,ext(seg(e,vec2(0.,-.75),vec2(0.,.75))-.36,z-top,.28,.24),10.);
+    // blade: spine at x=17.4, belly sweeping up to the point
+    vec2 k=g-vec2(17.35,0.); float bw=5.5; vec2 cc=vec2(0.,18.2);
+    float ed=max(k.x-bw,-k.x); vec2 kq=vec2(k.x/5.5,(g.y-14.6)/8.9)+1e-4; float kl=length(kq); float q2=(kl-1.)*kl/max(length(kq/vec2(5.5,8.9)),1e-6);
+    float b2=g.y>14.6?max(q2,-k.x):ed; b2=max(b2,5.-g.y);
+    float edge=g.y>14.6?-q2:bw-k.x; // distance from the cutting edge
+    float t2=.42+.36*smoothstep(.2,2.3,edge); t2-=.2*smoothstep(.2,-.2,seg(g,vec2(18.9,13.),vec2(18.9,15.8))-.36);
+      U(a,smax(b2,abs(z)-t2,.75)*.7,3.);
+    U(a,helix(g,z,.92),4.);
+  return a;}
+const float ZW=-6.5;
+vec3 nrm(vec3 p){vec2 e=vec2(.012,-.012);return normalize(e.xyy*map(p+e.xyy).x+e.yyx*map(p+e.yyx).x+e.yxy*map(p+e.yxy).x+e.xxx*map(p+e.xxx).x);}
+float hit(vec3 o,vec3 d,out float m){ // object only
+  float b=dot(o,d),c=dot(o,o)-260.,h=b*b-c; m=0.; if(h<0.)return -1.; h=sqrt(h); float t=max(-b-h,0.),T=-b+h;
+  for(int i=0;i<140;i++){vec2 r=map(o+d*t); if(r.x<.004){m=r.y;return t;} t+=r.x*.92; if(t>T)break;} return -1.;}
+float sb(vec3 d,vec3 l,vec2 s,float f){l=normalize(l);float k=dot(d,l);if(k<=0.)return 0.;vec3 u=normalize(cross(vec3(0,1,0),l)),v=cross(l,u);
+  vec2 q=abs(vec2(dot(d,u),dot(d,v))/k)-s;return smoothstep(f,-f,max(q.x,q.y));}
+vec3 env(vec3 d){
+  vec3 c=mix(vec3(.16,.16,.20),vec3(.62,.64,.70),smoothstep(-.8,.9,d.y));
+  c+=vec3(5.6,5.4,5.1)*sb(d,vec3(-.62,.85,.75),vec2(.6,.38),.05);
+  c+=rimc*sb(d,vec3(1.,-.15,.35),vec2(.22,.9),.08);
+  c+=vec3(1.25)*sb(d,vec3(.35,.25,1.),vec2(.30,.55),.25);
+  c*=mix(1.,.35,smoothstep(.1,.5,sb(d,vec3(-.2,-.5,1.),vec2(.5,.16),.2)));
+  return c;}
+vec3 cosd(vec3 n){float a=6.2831853*rnd(),z=rnd()*2.-1.;return normalize(n+vec3(sqrt(max(0.,1.-z*z))*vec2(cos(a),sin(a)),z)*.999);}
+void main(){
+  S=uint(gl_FragCoord.x)*1973u+uint(gl_FragCoord.y)*9277u+uint(frame)*26699u+1u; rnd();rnd();
+  float cx=cos(tilt.x),sx=sin(tilt.x),cy=cos(tilt.y),sy=sin(tilt.y);
+  M=mat3(cy,0,-sy,0,1,0,sy,0,cy)*mat3(1,0,0,0,cx,sx,0,-sx,cx);
+  vec2 u=(gl_FragCoord.xy+vec2(rnd(),rnd()))/res-.5; vec3 o=vec3(0,0,110.),d=normalize(vec3(u*span,0.)-o);
+  float m; float t=hit(o,d,m);
+  if(t<0.){ // shadow catcher
+    float k=(ZW-o.z)/d.z; vec3 p=o+d*k; vec3 l=cosd(vec3(0,0,1)); vec3 e=min(env(l),vec3(8.)); float lu=dot(e,vec3(.33));
+    float mm; bool occ=hit(p+vec3(0,0,.02),l,mm)>=0.; o0=vec4(0); o1=vec4(occ?lu*.12:lu,lu,0,1); return;}
+  vec3 T=vec3(1),L=vec3(0);
+  for(int b=0;b<5;b++){
+    vec3 p=o+d*t,n=nrm(p); int i=int(m+.5); vec3 al=col[i]; float me=pbr[i].x,ro=pbr[i].y;
+    if(dot(n,d)>0.)n=normalize(n-d*(dot(n,d)+.01));
+    float c=max(dot(-d,n),0.); float fr=pow(1.-c,5.); bool spec; 
+    if(me>.5){T*=mix(al,vec3(1),fr);spec=true;}
+    else{float F=.05+.95*fr*(1.-ro); float P=clamp(F,.25,.9); spec=rnd()<P; if(spec)T*=F/P; else T*=al*(1.-F)/(1.-P);}
+    if(spec){d=reflect(d,n); d=normalize(d+ro*ro*1.6*(cosd(n)-n*.5)); if(dot(d,n)<0.)d=reflect(d,n);} else d=cosd(n);
+    o=p+n*.02; t=hit(o,d,m);
+    if(t<0.){ if(d.z<0.){vec3 w=o+d*((ZW-o.z)/d.z); float f=exp(-dot(w.xy,w.xy)*.0012); L+=T*mix(env(d),wall,f);} else L+=T*env(d); break;}
+  }
+  L=min(L,vec3(9.)); o0=vec4(L,1.); o1=vec4(0,0,0,1);
+}
+</script>
+<script>
+// [sRGB colour, metal 0/1, roughness 0..1], in the order map() numbers them (0 is unused).
+const SHELL = ['#b1b0bb', 0, .62], DARK = ['#2b2935', 0, .6];
+const PURPLE = '#5a45b5', LAVENDER = '#a79fe0'; // the American SNES's two
+const MATERIALS = [
+  SHELL, SHELL, SHELL,
+  [PURPLE, 0, .6],     // 3 blade
+  [LAVENDER, 0, .6],   // 4 corkscrew
+  DARK,                // 5 D-pad
+  ['#ff3b30', 0, .42], // 6 A
+  ['#ffc400', 0, .42], // 7 B
+  ['#19b34a', 0, .42], // 8 Y
+  ['#1677ff', 0, .42], // 9 X
+  DARK,                // 10 Start, Select
+  SHELL,
+];
+const TILT = [-20, 20];     // degrees about x, then y
+const SPAN = 43.8;          // grid units across the 108 dp canvas
+const CENTRE = [12.4, 12.3];
+const WALL = '#4a4460';     // what the knife reflects from behind it
+const RIM = [1.7, 1.6, 2.0];
+const EXPOSURE = .9;
+
+async function render(size, samples) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const gl = canvas.getContext('webgl2');
+  if (!gl?.getExtension('EXT_color_buffer_float') || !gl.getExtension('EXT_float_blend')) throw Error('needs WebGL 2 with float blending');
+  const program = gl.createProgram();
+  const vert = '#version 300 es\nvoid main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1)*4.-1.;gl_Position=vec4(p,0,1);}';
+  for (const [type, source] of [[gl.VERTEX_SHADER, vert], [gl.FRAGMENT_SHADER, document.getElementById('frag').textContent.trim()]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  gl.useProgram(program);
+  // Two accumulators: the knife (premultiplied), and the wall's light with and without it.
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  for (let i = 0; i < 2; i++) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, size, size);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, texture, 0);
+  }
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  gl.viewport(0, 0, size, size);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  const at = name => gl.getUniformLocation(program, name);
+  const linear = hex => [1, 3, 5].map(i => {
+    const c = parseInt(hex.substr(i, 2), 16) / 255;
+    return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
+  });
+  gl.uniform1f(at('res'), size);
+  gl.uniform2f(at('tilt'), ...TILT.map(a => a * Math.PI / 180));
+  gl.uniform1f(at('span'), SPAN);
+  gl.uniform2f(at('ctr'), ...CENTRE);
+  gl.uniform3f(at('wall'), ...linear(WALL));
+  gl.uniform3f(at('rimc'), ...RIM);
+  gl.uniform3fv(at('col'), MATERIALS.flatMap(m => linear(m[0])));
+  gl.uniform2fv(at('pbr'), MATERIALS.flatMap(m => [m[1], m[2]]));
+  for (let i = 0; i < samples; i++) {
+    gl.uniform1i(at('frame'), i);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (i % 4 === 3) { gl.finish(); await new Promise(r => setTimeout(r)); }
+  }
+  const read = i => {
+    const data = new Float32Array(size * size * 4);
+    gl.readBuffer(gl.COLOR_ATTACHMENT0 + i);
+    gl.readPixels(0, 0, size, size, gl.RGBA, gl.FLOAT, data);
+    return data;
+  };
+  const knife = read(0), wall = read(1);
+  const tone = c => {
+    c *= EXPOSURE;
+    c = c < .7 ? c : .7 + .3 * Math.tanh((c - .7) / .5);
+    c = c <= .0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - .055;
+    return Math.max(0, Math.min(1, c));
+  };
+  const SHADOW = [20, 10, 30];
+  const out = document.createElement('canvas');
+  out.width = out.height = size;
+  const ctx = out.getContext('2d'), image = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const s = ((size - 1 - y) * size + x) * 4, d = (y * size + x) * 4;
+    const alpha = knife[s + 3] / samples;
+    const dark = wall[s + 1] > 0 ? Math.max(0, 1 - wall[s] / wall[s + 1] - .03) * .9 : 0;
+    const shadow = (1 - alpha) * dark, total = alpha + shadow;
+    for (let k = 0; k < 3; k++) {
+      const c = alpha > 0 ? tone(knife[s + k] / knife[s + 3]) : 0;
+      image.data[d + k] = total > 0 ? 255 * (c * alpha + SHADOW[k] / 255 * shadow) / total : 0;
+    }
+    image.data[d + 3] = 255 * total;
+  }
+  ctx.putImageData(image, 0, 0);
+  return out.toDataURL('image/png');
+}
+if (!navigator.webdriver) render(1080, 550).then(
+  url => { document.getElementById('out').src = url; document.getElementById('status').textContent = 'Done: right-click the image to save it.'; },
+  e => { document.getElementById('status').textContent = e.message; });
+</script></html>
