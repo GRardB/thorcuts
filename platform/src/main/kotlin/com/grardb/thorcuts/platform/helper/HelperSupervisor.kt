@@ -12,6 +12,7 @@ import com.grardb.thorcuts.core.helper.HelperProtocol
 import com.grardb.thorcuts.core.pad.PadAction
 import com.grardb.thorcuts.core.rules.CompiledTable
 import com.grardb.thorcuts.platform.pad.ControllerNumbers
+import com.grardb.thorcuts.platform.pad.ThorPnp
 import com.grardb.thorcuts.platform.privilege.PserviceGateway
 import java.io.OutputStream
 
@@ -119,14 +120,20 @@ class HelperSupervisor(
         // the value is stored, the pad is absent for seconds afterwards, and an
         // early sample reads that transient absence as RESTORE. Do not collapse
         // the two into one call.
-        val onStart = ControllerNumbers.assess()
-        Log.i(TAG, "PAD_ASSESS start action=${onStart.action} why=${onStart.why}")
-        if (onStart.action == PadAction.RESTORE) {
-            onMessage(HelperMessage.Log("restoring the controller numbering: ${onStart.why}"))
-            // A null reply from pservice means the cycle never ran, so the pad is
-            // still wrong. Say so, with the same recovery the helper names.
-            if (!ControllerNumbers.restoreNumbering(gateway)) {
-                onMessage(HelperMessage.Log(RESTORE_FAILED))
+        //
+        // Not while Thor PnP runs: the numbering is its own then (ThorPnp says why).
+        if (ThorPnp.isRunning()) {
+            Log.i(TAG, "PAD_ASSESS start skipped: Thor PnP is running")
+        } else {
+            val onStart = ControllerNumbers.assess()
+            Log.i(TAG, "PAD_ASSESS start action=${onStart.action} why=${onStart.why}")
+            if (onStart.action == PadAction.RESTORE) {
+                onMessage(HelperMessage.Log("restoring the controller numbering: ${onStart.why}"))
+                // A null reply from pservice means the cycle never ran, so the pad is
+                // still wrong. Say so, with the same recovery the helper names.
+                if (!ControllerNumbers.restoreNumbering(gateway)) {
+                    onMessage(HelperMessage.Log(RESTORE_FAILED))
+                }
             }
         }
 
@@ -251,6 +258,10 @@ class HelperSupervisor(
         // takeover, whose "pad left renumbered" line would also overwrite the
         // helper's "RESTORE FAILED …" warning in CoordinatorState.helperState's
         // single message slot. That warning is the one this whole task exists to deliver.
+        if (ThorPnp.isRunning()) {
+            Log.i(TAG, "PAD_ASSESS stop skipped: Thor PnP is running")
+            return
+        }
         val after = ControllerNumbers.assessAfterSettle()
         Log.i(TAG, "PAD_ASSESS stop action=${after.action} why=${after.why}")
         if (after.action == PadAction.RESTORE) {
@@ -319,9 +330,17 @@ class HelperSupervisor(
         // WITHOUT the takeover argument — degrading safely, and silently never
         // doing the thing. When no restore ran, the pad is already there and this
         // returns on its first turn at no cost.
-        val assessment = ControllerNumbers.assessAfterSettle()
-        val takeover = assessment.action == PadAction.TAKE_OVER
-        Log.i(TAG, "PAD_ASSESS launch action=${assessment.action} why=${assessment.why}")
+        //
+        // With Thor PnP running there is nothing to take over: the helper finds it by itself
+        // and runs in front of it.
+        val takeover = if (ThorPnp.isRunning()) {
+            Log.i(TAG, "PAD_ASSESS launch skipped: Thor PnP is running")
+            false
+        } else {
+            val assessment = ControllerNumbers.assessAfterSettle()
+            Log.i(TAG, "PAD_ASSESS launch action=${assessment.action} why=${assessment.why}")
+            assessment.action == PadAction.TAKE_OVER
+        }
         val arg = if (takeover) " takeover" else ""
 
         val result = gateway.execScript(

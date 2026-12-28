@@ -401,6 +401,29 @@ class ThorcutsCoordinatorTest {
     }
 
     @Test
+    fun `Thor PnP starting and stopping relaunches every time and is never a loss`() {
+        val c = coordinator()
+        c.setEnabled(true)
+        now = 1_000
+        channel.emit(HelperMessage.Exiting("Thor PnP started"))
+        now = 2_000
+        channel.emit(HelperMessage.Exiting("Thor PnP stopped"))
+        now = 3_000
+        channel.emit(HelperMessage.Exiting("signal"))          // the first real loss
+        assertTrue(switch.on)
+        assertTrue(c.state.value.running)
+        assertNull(c.state.value.transition)
+        assertEquals(listOf("start", "start", "start", "start"), channel.calls)
+        assertEquals(listOf(true), held)
+        now = 4_000
+        channel.emit(HelperMessage.Exiting("Thor PnP started")) // does not close the chain
+        now = 5_000
+        channel.emit(HelperMessage.Exiting("signal"))          // the second within a minute
+        assertFalse(switch.on)
+        assertFalse(c.state.value.running)
+    }
+
+    @Test
     fun `a user-driven start resets the chain`() {
         val c = coordinator()
         c.setEnabled(true)

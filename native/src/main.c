@@ -22,6 +22,7 @@
 #include "net.h"
 #include "ruletable.h"
 #include "takeover.h"
+#include "thorpnp.h"
 #include "uinput.h"
 
 #include <dirent.h>
@@ -46,6 +47,12 @@ static tc_device g_gpio;
 static tc_uinput g_vpad;
 static tc_uinput g_vgpio;
 static int       g_sock = -1;
+/* Thor PnP's daemon while we run in front of it (thorpnp.h), else -1. With it there is no pad
+   twin: what the matcher lets through goes back over this socket. */
+static int       g_front = -1;
+/* "thorcuts.pad", held while the pad is ours alone. Closed by _exit and never before: Thor
+   PnP takes the pad the moment it is gone, so it must outlive release_all(). */
+static int       g_claim = -1;
 static volatile sig_atomic_t g_signalled = 0;
 
 /* The rule table the app last pushed, as parsed. The MATCHER keeps its own copies —
@@ -181,6 +188,16 @@ static void handle_table(const char *line) {
         how == TC_SET_INSTALLED ? "installed" : "deferred");
 }
 
+/* The pad's way out: Thor PnP when we run in front of it, else our twin. */
+static int pad_emit(tc_event ev) {
+    if (g_front >= 0) return tc_front_emit(g_front, ev.type, ev.code, ev.value);
+    return tc_uinput_emit(&g_vpad, ev.type, ev.code, ev.value);
+}
+
+static int pad_syn(void) {
+    return g_front >= 0 ? tc_front_flush(g_front) : tc_uinput_syn(&g_vpad);
+}
+
 static void leave(const char *reason) {
     say("X %s", reason);
     release_all();
@@ -253,13 +270,14 @@ static void apply(tc_decision d, bool capture, bool *out_panic, bool *out_dirty_
                   bool *out_dirty_gpio) {
     if (capture && d.kind != TC_PANIC && !owed_release(d)) return;
 
-    tc_uinput *v = d.ev.dev == TC_DEV_GPIO ? &g_vgpio : &g_vpad;
     bool *dirty = d.ev.dev == TC_DEV_GPIO ? out_dirty_gpio : out_dirty_pad;
 
     switch (d.kind) {
         case TC_FORWARD:
         case TC_SYNTH:
-            if (tc_uinput_emit(v, d.ev.type, d.ev.code, d.ev.value) == 0) {
+            if ((d.ev.dev == TC_DEV_GPIO
+                     ? tc_uinput_emit(&g_vgpio, d.ev.type, d.ev.code, d.ev.value)
+                     : pad_emit(d.ev)) == 0) {
                 *dirty = true;
                 note_emitted(d.ev);
             } else {
@@ -279,13 +297,90 @@ static void apply(tc_decision d, bool capture, bool *out_panic, bool *out_dirty_
     }
 }
 
+/* The exit reasons that are not a loss but a change of mode: the app starts us again at once
+   and does not count them (ThorcutsCoordinator.kt has the same two strings). */
+#define LEAVE_PNP_STARTED "Thor PnP started"
+#define LEAVE_PNP_STOPPED "Thor PnP stopped"
+
+/* How long to stay out of the way after Thor PnP's daemon died. Its script puts the pad back
+   (about 6 s, cycling the same setting we would) and its app starts it again (under 20 s). */
+#define PNP_CLEANUP_MS 20000
+
+/* One turn of waiting on the app's socket, for the times we hold nothing and only wait. Leaves
+   when the app asks, or is gone. Everything but pings and the stop is dropped: the app pushes
+   tables only after our "R". */
+static void serve_app_while_waiting(tc_lines *reader, int64_t *last_ping) {
+    char line[TC_LINE_MAX];
+    int r;
+    while ((r = tc_read_line(reader, line, sizeof line)) == 1) {
+        if (line[0] == 'P') *last_ping = now_ms();
+        if (line[0] == 'S') leave("stop requested");
+    }
+    if (r < 0) leave("socket eof");
+    if (g_signalled) leave("signal");
+    if (now_ms() - *last_ping > PING_TIMEOUT_MS) leave("watchdog: no ping");
+}
+
+/* Thor PnP's daemon is gone. Let go of everything, wait until its cleanup is over, and leave,
+   so that the app starts a helper that takes the pad the ordinary way — or in front of Thor
+   PnP again, if that came back. */
+static void pnp_stopped(bool clean, tc_lines *reader) {
+    release_all();
+    close(g_front);
+    g_front = -1;
+    if (!clean) {
+        say("L Thor PnP stopped unexpectedly; waiting for it to put the controller back");
+        int64_t last_ping = now_ms(), end = now_ms() + PNP_CLEANUP_MS;
+        while (now_ms() < end) {
+            struct pollfd p = {.fd = g_sock, .events = POLLIN};
+            poll(&p, 1, 500);
+            serve_app_while_waiting(reader, &last_ping);
+            int back = tc_front_connect();
+            if (back >= 0) {
+                close(back);
+                break;
+            }
+        }
+    }
+    leave(LEAVE_PNP_STOPPED);
+}
+
+/* Thor PnP lent us the pad. The descriptor shares its open file, and so its grab, with
+   hotseatd: [grabbed] stays false, because an ungrab here would let the pad loose there. */
+static void take_lent_pad(int fd) {
+    tc_close(&g_pad);
+    tc_device_init(&g_pad);
+    g_pad.fd = fd;
+    if (ioctl(fd, EVIOCGNAME(sizeof g_pad.name - 1), g_pad.name) < 0) g_pad.name[0] = '\0';
+    snprintf(g_pad.path, sizeof g_pad.path, "(lent by Thor PnP)");
+    say("L pad %s %s", g_pad.name, g_pad.path);
+}
+
+/* Wait until Thor PnP has set up its players and lends us the pad. It can take a minute right
+   after boot, and there is nothing to match on before. */
+static void wait_for_lent_pad(tc_lines *reader) {
+    say("L Thor PnP is running; waiting for the controller from it");
+    int64_t last_ping = now_ms();
+    while (g_pad.fd < 0) {
+        struct pollfd p[2] = {{.fd = g_sock, .events = POLLIN}, {.fd = g_front, .events = POLLIN}};
+        poll(p, 2, 500);
+        serve_app_while_waiting(reader, &last_ping);
+        int fd = -1;
+        switch (tc_front_read(g_front, &fd)) {
+            case TC_FRONT_PAD:     take_lent_pad(fd); break;
+            case TC_FRONT_BYE:     pnp_stopped(true, reader); break;
+            case TC_FRONT_GONE:    pnp_stopped(false, reader); break;
+            case TC_FRONT_NOTHING: break;
+        }
+    }
+}
 
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: thorcutsd <abstract-socket-name> [takeover]\n");
         return 2;
     }
-    const bool want_takeover = (argc > 2 && strcmp(argv[2], "takeover") == 0);
+    bool want_takeover = (argc > 2 && strcmp(argv[2], "takeover") == 0);
 
     tc_device_init(&g_pad);
     tc_device_init(&g_gpio);
@@ -333,8 +428,26 @@ int main(int argc, char **argv) {
             "\"takeover\"; running without one", argv[2]);
     }
 
+    /* Ours or Thor PnP's? Claim first, look second (thorpnp.h says why). Another holder of the
+       claim is a previous helper of ours finishing its teardown; the app waits for that before
+       it starts us, so this is a formality. */
+    for (int i = 0; i < 50 && (g_claim = tc_front_claim()) < 0; i++) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 100 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    if (g_claim < 0) say("L WARNING could not claim the pad; Thor PnP may not wait for us");
+    g_front = tc_front_connect();
+    if (g_front >= 0) {
+        close(g_claim);
+        g_claim = -1;
+        want_takeover = false;
+        wait_for_lent_pad(&reader);
+    }
+
     int opened = 0;
-    if (tc_open_pad(&g_pad) == 0) {
+    if (g_front >= 0) {
+        opened++;
+    } else if (tc_open_pad(&g_pad) == 0) {
         opened++;
         say("L pad %s at %s", g_pad.name, g_pad.path);
     } else {
@@ -460,7 +573,7 @@ int main(int argc, char **argv) {
     /* The pad's twin carries its SOURCE'S NAME verbatim, because an emulator's
        saved mapping contains it — Dolphin stores "Android/1/Odin Controller".
        When the takeover ran, the twin already exists and is that clone. */
-    if (g_pad.fd >= 0 && g_vpad.fd < 0) {
+    if (g_front < 0 && g_pad.fd >= 0 && g_vpad.fd < 0) {
         if (tc_uinput_create(&g_pad, g_pad.name, &g_vpad) == 0) {
             say("L virtual pad created as \"%s\"", g_pad.name);
         } else {
@@ -498,9 +611,10 @@ int main(int argc, char **argv) {
 
     /* Grab LAST, once the twins are live. Grabbing before there is somewhere to
        re-emit would leave the controller dead with no route back. */
-    if (g_pad.fd >= 0 && tc_grab(&g_pad) != 0) leave("cannot grab pad");
+    if (g_front < 0 && g_pad.fd >= 0 && tc_grab(&g_pad) != 0) leave("cannot grab pad");
     if (g_gpio.fd >= 0 && tc_grab(&g_gpio) != 0) leave("cannot grab gpio-keys");
-    say("L grabbed; Android now sees only the twins");
+    say(g_front >= 0 ? "L running in front of Thor PnP"
+                     : "L grabbed; Android now sees only the twins");
 
     /* Count what is actually OPEN at the moment of reporting rather than carrying
        the startup tally forward. `opened` goes stale in both directions once a
@@ -514,6 +628,7 @@ int main(int argc, char **argv) {
     tc_init(&g_matcher);
 
     int64_t last_ping = now_ms();
+    int64_t last_look = now_ms();
     int64_t deadline = -1;
     /* Match mode until the app's editor asks for capture (`M capture`): a fresh helper never
        swallows on its own, and outside a recording the socket carries no `E` lines. */
@@ -530,7 +645,7 @@ int main(int argc, char **argv) {
         if (timeout < 0) timeout = 0;
         if (timeout > 1000) timeout = 1000;
 
-        struct pollfd fds[3];
+        struct pollfd fds[4];
         int nfds = 0;
         int sock_i = nfds;
         fds[nfds].fd = g_sock;
@@ -546,6 +661,14 @@ int main(int argc, char **argv) {
         if (g_gpio.fd >= 0) {
             gpio_i = nfds;
             fds[nfds].fd = g_gpio.fd;
+            fds[nfds].events = POLLIN;
+            nfds++;
+        }
+
+        int front_i = -1;
+        if (g_front >= 0) {
+            front_i = nfds;
+            fds[nfds].fd = g_front;
             fds[nfds].events = POLLIN;
             nfds++;
         }
@@ -580,6 +703,39 @@ int main(int argc, char **argv) {
             /* The socket IS the lifeline. Losing it means the matcher is gone,
                so the devices must not stay grabbed. */
             if (r < 0) leave("socket eof");
+        }
+
+        /* --- Thor PnP --- */
+        if (front_i >= 0 && fds[front_i].revents) {
+            int fd = -1;
+            switch (tc_front_read(g_front, &fd)) {
+                case TC_FRONT_PAD:
+                    take_lent_pad(fd);
+                    /* This turn's poll result is about the pad just closed. */
+                    pad_i = -1;
+                    break;
+                case TC_FRONT_BYE:     pnp_stopped(true, &reader); break;
+                case TC_FRONT_GONE:    pnp_stopped(false, &reader); break;
+                case TC_FRONT_NOTHING: break;
+            }
+        }
+        /* AYN rebuilt its pad: the lent one is dead, and Thor PnP lends us the next. Without
+           this poll would report it on every turn. */
+        if (front_i >= 0 && pad_i >= 0 && (fds[pad_i].revents & (POLLHUP | POLLERR))) {
+            tc_close(&g_pad);
+            pad_i = -1;
+        }
+        if (g_front < 0 && now_ms() - last_look >= 1000) {
+            last_look = now_ms();
+            int fd = tc_front_connect();
+            if (fd >= 0) {
+                close(fd);
+                /* It is waiting for our claim and then rebuilds the pad and its numbering
+                   itself, so ours is not put back: that would be seconds of no controller,
+                   only to be undone. Unless the pad is missing: it needs one to start. */
+                if (g_pad.fd >= 0) g_numbering_disturbed = false;
+                leave(LEAVE_PNP_STARTED);
+            }
         }
 
         /* --- devices --- */
@@ -619,7 +775,7 @@ int main(int argc, char **argv) {
                 }
             }
             /* One report per batch, per device that actually emitted something. */
-            if (dirty_pad && tc_uinput_syn(&g_vpad) != 0) {
+            if (dirty_pad && pad_syn() != 0) {
                 static bool warned = false;
                 warn_once(&warned, "SYN_REPORT to the pad twin failed");
             }
@@ -644,7 +800,7 @@ int main(int argc, char **argv) {
             for (uint8_t k = 0; k < out.n; k++) {
                 apply(out.items[k], capture, &panic, &dirty_pad, &dirty_gpio);
             }
-            if (dirty_pad && tc_uinput_syn(&g_vpad) != 0) {
+            if (dirty_pad && pad_syn() != 0) {
                 static bool warned = false;
                 warn_once(&warned, "SYN_REPORT to the pad twin failed");
             }

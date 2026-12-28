@@ -24,7 +24,7 @@ mkdir -p "$(dirname "$OUT")"
 
 "$CC" -std=c11 -Wall -Wextra -Werror -O2 -fPIE -pie \
     -o "$OUT" src/matcher.c src/ruletable.c src/net.c src/evdev.c src/uinput.c \
-    src/takeover.c src/main.c
+    src/takeover.c src/thorpnp.c src/main.c
 
 echo "built $OUT"
 ls -l "$OUT"

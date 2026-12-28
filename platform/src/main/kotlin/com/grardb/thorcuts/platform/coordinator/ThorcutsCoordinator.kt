@@ -44,6 +44,10 @@ private const val RELAUNCH_WINDOW_MS = 60_000L
  *  carried as `X panic combo`. */
 private const val PANIC = "panic combo"
 
+/** The helper's exit reasons that are no loss: Thor PnP came or went, and a fresh helper has to
+ *  run in front of it, or without it (native/src/main.c's LEAVE_PNP_*). */
+private val MODE_CHANGES = setOf("Thor PnP started", "Thor PnP stopped")
+
 /**
  * What the holder shows: the switch and its transition, whether the helper runs and is live,
  * why the last start failed when it did ([failure] — the one line the main screen keeps of
@@ -140,7 +144,8 @@ sealed interface ImportOutcome {
  * session's socket before binding. A second loss within a minute of the previous one gives
  * up: the switch goes OFF with the reason, as the panic combo turns it off — the user asked
  * for the controller back, or the helper could not stay up, and nothing may re-grab it
- * until they say so. Any user-driven start forgives the chain.
+ * until they say so. Any user-driven start forgives the chain. A helper that leaves because
+ * Thor PnP started or stopped is relaunched the same way but never counts as a loss.
  *
  * The recorder. [startRecording] holds the helper in capture mode — every raw event comes up
  * and feeds [recording], nothing but the panic goes out — exactly while [recording] is
@@ -641,13 +646,13 @@ class ThorcutsCoordinator(
      * has already turned the switch off, so it releases here; an unasked loss with the
      * switch on is relaunched or, within a minute of the previous one, given up on.
      */
-    private fun lost(helperState: String) {
+    private fun lost(helperState: String, modeChange: Boolean = false) {
         log.w("HELPER_LOST $helperState")
         row("HELPER $helperState")
         // Nothing left to listen to: the gate went with the helper, and the editor's
         // recording block must not keep asking for a combo. No send — nothing is connected.
         _recording.value = null
-        val d = decideLoss(helperState)
+        val d = decideLoss(helperState, modeChange)
         when (d.verdict) {
             Loss.STOPPING -> Unit
             Loss.RELEASE -> release()
@@ -673,9 +678,10 @@ class ThorcutsCoordinator(
      * own transition for the relaunch queued behind it) and marks the relaunch owed. A give-up
      * turns the switch off at a fresh epoch. A give-up or a RELEASE that finds a relaunch
      * still queued cancels it, and ends the "restarting…" that relaunch would have ended.
+     * A [modeChange] is always relaunched, and neither opens nor continues a chain.
      */
     @Synchronized
-    private fun decideLoss(helperState: String): LossDecision {
+    private fun decideLoss(helperState: String, modeChange: Boolean): LossDecision {
         val now = clock()
         val owed = relaunchOwed
         var verdict = Loss.RELEASE
@@ -683,6 +689,7 @@ class ThorcutsCoordinator(
             verdict = when {
                 s.transition == STOPPING -> Loss.STOPPING
                 !s.enabled || !s.running -> Loss.RELEASE
+                modeChange -> Loss.RELAUNCH
                 lastLossAt.let { it != null && now - it < RELAUNCH_WINDOW_MS } -> Loss.GIVE_UP
                 else -> Loss.RELAUNCH
             }
@@ -707,7 +714,7 @@ class ThorcutsCoordinator(
         }
         when (verdict) {
             Loss.RELAUNCH -> {
-                lastLossAt = now
+                if (!modeChange) lastLossAt = now
                 relaunchOwed = true
                 log.i("RELAUNCH after $helperState")
                 row("RELAUNCH after $helperState")
@@ -762,7 +769,7 @@ class ThorcutsCoordinator(
                     // and at a fresh epoch, so a stale queued ON cannot land after it.
                     writeSwitch(false, switchOff(), by = "panic")
                 }
-                lost("exited: ${message.reason}")
+                lost("exited: ${message.reason}", modeChange = message.reason in MODE_CHANGES)
             }
             is HelperMessage.Fired -> store.fired(message.generation, message.index)
             // Raw events arrive only in capture mode, and only the recorder wants them.
